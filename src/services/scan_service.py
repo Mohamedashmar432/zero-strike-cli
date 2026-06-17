@@ -30,6 +30,7 @@ class ScanConfig:
     output_dir: Path = field(default_factory=lambda: Path("./reports"))
     local_path: Path | None = None  # if set: skip clone, scan in-place, skip cleanup
     debug: bool = False  # enables litellm._turn_on_debug() for verbose LLM request/response logging
+    pat_override: str | None = None  # None = look up env/DB; "" = explicitly no auth (public repo)
 
 
 class ScanService:
@@ -64,15 +65,25 @@ class ScanService:
                 else:
                     # ── REMOTE SCAN ───────────────────────────────────────────
                     progress.update(task, description="Cloning repository…")
-                    pat = self._get_pat(config.source)
+                    pat = self._get_pat(config.source, pat_override=config.pat_override)
                     temp_dir.mkdir(parents=True, exist_ok=True)
-                    scan_path = AzureDevOpsIntegration().clone(
-                        repo_url=config.repo_url,
-                        branch=config.branch,
-                        pat=pat,
-                        target_dir=temp_dir,
-                        scan_id=scan_id,
-                    )
+                    if config.source == "github":
+                        from src.integrations.github import GitHubIntegration
+                        scan_path = GitHubIntegration().clone(
+                            repo_url=config.repo_url,
+                            branch=config.branch,
+                            token=pat,
+                            target_dir=temp_dir,
+                            scan_id=scan_id,
+                        )
+                    else:
+                        scan_path = AzureDevOpsIntegration().clone(
+                            repo_url=config.repo_url,
+                            branch=config.branch,
+                            pat=pat,
+                            target_dir=temp_dir,
+                            scan_id=scan_id,
+                        )
                     display_name = config.repo_url
 
                 progress.update(task, description="Detecting technology stack…")
@@ -147,7 +158,7 @@ class ScanService:
                     cleanup.destroy(temp_dir)
 
     def _get_pat(self, source: str, pat_override: str | None = None) -> str:
-        if pat_override:
+        if pat_override is not None:  # explicit "" means "no auth" (public repo)
             return pat_override
 
         env_key = {

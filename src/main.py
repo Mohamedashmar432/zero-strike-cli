@@ -31,7 +31,7 @@ console = Console()
 
 @app.command()
 def scan(
-    source: str = typer.Option("azure-devops", "--source", help="VCS provider (azure-devops, github, gitlab)"),
+    source: Optional[str] = typer.Option(None, "--source", help="VCS provider (azure-devops, github)"),
     repo_url: Optional[str] = typer.Option(None, "--repo-url", help="Remote repository URL (omit for interactive mode)"),
     branch: Optional[str] = typer.Option(None, "--branch", help="Branch to scan"),
     ai_provider: Optional[str] = typer.Option(None, "--ai-provider", help="AI provider override"),
@@ -83,8 +83,9 @@ def scan(
             debug=debug,
         )
     else:
-        # ── Interactive: pick from saved Azure DevOps repos ───────────────
-        config = _interactive_scan_config(source, branch, ai_provider, output, debug)
+        # ── Interactive: pick platform then repo/branch ───────────────────
+        resolved_source = source or _pick_platform()
+        config = _interactive_scan_config(resolved_source, branch, ai_provider, output, debug)
 
     ScanService().execute(config)
 
@@ -100,7 +101,27 @@ def _load_default_ai_provider() -> str:
     return "anthropic"
 
 
+def _pick_platform() -> str:
+    console.print("\n[bold]Select Source Control Platform[/bold]\n")
+    console.print("  1. Azure DevOps")
+    console.print("  2. GitHub\n")
+    choice = Prompt.ask("Platform", default="1").strip()
+    return "github" if choice == "2" else "azure-devops"
+
+
 def _interactive_scan_config(
+    source: str,
+    branch_override: str | None,
+    ai_provider_override: str | None,
+    output: str,
+    debug: bool = False,
+):
+    if source == "github":
+        return _interactive_github_scan_config(branch_override, ai_provider_override, output, debug)
+    return _interactive_azdo_scan_config(source, branch_override, ai_provider_override, output, debug)
+
+
+def _interactive_azdo_scan_config(
     source: str,
     branch_override: str | None,
     ai_provider_override: str | None,
@@ -113,11 +134,26 @@ def _interactive_scan_config(
     from src.services.scan_service import ScanConfig
 
     cfg_svc = ConfigService()
-    sc = cfg_svc.get_default_source_control(platform=source)
-    if not sc:
-        console.print(f"[red]No saved credentials for '{source}'.[/red]")
-        console.print(f"Run: [bold]zero-strike config azure[/bold]")
+
+    all_azure = [sc for sc in cfg_svc.list_source_controls() if sc.platform == "azure-devops"]
+    if not all_azure:
+        console.print("[red]No saved Azure DevOps credentials.[/red]")
+        console.print("Run: [bold]zero-strike config azure[/bold]")
         raise typer.Exit(1)
+
+    if len(all_azure) == 1:
+        sc = all_azure[0]
+    else:
+        console.print("\n[bold]Saved Azure DevOps Configs:[/bold]")
+        for i, c in enumerate(all_azure, 1):
+            tag = " [green](default)[/green]" if c.is_default else ""
+            console.print(f"  {i}. {c.organization} / {c.project}{tag}")
+        choice = Prompt.ask("Select config", default="1")
+        try:
+            sc = all_azure[int(choice) - 1]
+        except (IndexError, ValueError):
+            console.print("[red]Invalid selection.[/red]")
+            raise typer.Exit(1)
 
     pat = cfg_svc.get_pat(sc)
     azdo = AzureDevOpsIntegration()
@@ -133,7 +169,6 @@ def _interactive_scan_config(
         console.print("[red]No repositories found.[/red]")
         raise typer.Exit(1)
 
-    # Show repo menu
     console.print("\n[bold]Available Repositories:[/bold]")
     for i, repo in enumerate(repos, 1):
         console.print(f"  {i}. {repo['name']}")
@@ -145,7 +180,6 @@ def _interactive_scan_config(
         console.print("[red]Invalid selection.[/red]")
         raise typer.Exit(1)
 
-    # List branches
     try:
         branches = azdo.list_branches(sc.organization, sc.project, selected_repo["id"], pat)
     except Exception:
@@ -166,7 +200,6 @@ def _interactive_scan_config(
     else:
         selected_branch = branch_choice
 
-    # Resolve AI provider
     if ai_provider_override:
         ai_provider = ai_provider_override
     else:
@@ -186,6 +219,141 @@ def _interactive_scan_config(
         branch=selected_branch,
         ai_provider=ai_provider,
         output_dir=Path(output),
+        debug=debug,
+    )
+
+
+def _interactive_github_scan_config(
+    branch_override: str | None,
+    ai_provider_override: str | None,
+    output: str,
+    debug: bool = False,
+):
+    from pathlib import Path
+    from src.integrations.github import GitHubIntegration
+    from src.services.config_service import ConfigService
+    from src.services.scan_service import ScanConfig
+
+    cfg_svc = ConfigService()
+    gh = GitHubIntegration()
+
+    saved_gh = [sc for sc in cfg_svc.list_source_controls() if sc.platform == "github"]
+
+    repo_url: str = ""
+    token: str = ""
+
+    if saved_gh:
+        console.print("\n[bold]GitHub[/bold]\n")
+        console.print("  1. Use saved credentials (browse repos)")
+        console.print("  2. Enter URL manually\n")
+        mode = Prompt.ask("Mode", default="1").strip()
+    else:
+        mode = "2"
+
+    if mode == "1" and saved_gh:
+        if len(saved_gh) == 1:
+            sc = saved_gh[0]
+        else:
+            console.print("\n[bold]Saved GitHub Configs:[/bold]")
+            for i, c in enumerate(saved_gh, 1):
+                tag = " [green](default)[/green]" if c.is_default else ""
+                console.print(f"  {i}. {c.organization}{tag}")
+            choice = Prompt.ask("Select config", default="1")
+            try:
+                sc = saved_gh[int(choice) - 1]
+            except (IndexError, ValueError):
+                console.print("[red]Invalid selection.[/red]")
+                raise typer.Exit(1)
+
+        token = cfg_svc.get_pat(sc)
+        owner = sc.organization
+
+        console.print(f"\n[bold]Fetching repositories for {owner}…[/bold]")
+        try:
+            repos = gh.list_repositories(owner, token)
+        except Exception as exc:
+            console.print(f"[red]Failed to list repositories: {exc}[/red]")
+            raise typer.Exit(1)
+
+        if not repos:
+            console.print("[red]No repositories found.[/red]")
+            raise typer.Exit(1)
+
+        console.print(f"\n[bold]Available Repositories ({owner}):[/bold]")
+        for i, r in enumerate(repos, 1):
+            console.print(f"  {i}. {r['name']}")
+
+        repo_choice = Prompt.ask("Select repository", default="1")
+        try:
+            selected_repo = repos[int(repo_choice) - 1]
+        except (IndexError, ValueError):
+            console.print("[red]Invalid selection.[/red]")
+            raise typer.Exit(1)
+
+        repo_url = selected_repo["clone_url"]
+        repo_name = selected_repo["name"]
+
+        try:
+            branches = gh.list_branches(owner, repo_name, token)
+        except Exception:
+            branches = ["main"]
+    else:
+        # Manual URL entry
+        repo_url = Prompt.ask("Repository URL (e.g. https://github.com/owner/repo)").strip()
+        if not repo_url:
+            console.print("[red]Repository URL is required.[/red]")
+            raise typer.Exit(1)
+
+        token = Prompt.ask(
+            "Personal Access Token (press Enter to skip for public repos)",
+            default="",
+            password=True,
+        ).strip()
+
+        # Parse owner/repo from URL for branch listing
+        parts = repo_url.rstrip("/").replace(".git", "").split("/")
+        owner_part = parts[-2] if len(parts) >= 2 else ""
+        repo_name_part = parts[-1] if parts else ""
+
+        try:
+            branches = gh.list_branches(owner_part, repo_name_part, token)
+        except Exception:
+            branches = ["main"]
+
+    console.print(f"\n[bold]Available Branches:[/bold]")
+    for i, b in enumerate(branches, 1):
+        console.print(f"  {i}. {b}")
+
+    default_branch = cfg_svc.get_preference("default_branch", "main")
+    branch_input = branch_override or Prompt.ask("Select branch", default=default_branch)
+
+    if branch_input.isdigit():
+        try:
+            selected_branch = branches[int(branch_input) - 1]
+        except IndexError:
+            selected_branch = branch_input
+    else:
+        selected_branch = branch_input
+
+    if ai_provider_override:
+        ai_provider = ai_provider_override
+    else:
+        llm = cfg_svc.get_default_llm_provider()
+        if not llm:
+            console.print("[red]No AI provider configured.[/red]")
+            console.print("Run: [bold]zero-strike config llm[/bold]")
+            raise typer.Exit(1)
+        ai_provider = llm.provider_name
+
+    console.print(f"\n[dim]Scanning [bold]{repo_url}[/bold] @ {selected_branch} with {ai_provider}[/dim]\n")
+
+    return ScanConfig(
+        source="github",
+        repo_url=repo_url,
+        branch=selected_branch,
+        ai_provider=ai_provider,
+        output_dir=Path(output),
+        pat_override=token if token else "",
         debug=debug,
     )
 
@@ -242,15 +410,18 @@ def config_menu(ctx: typer.Context) -> None:
     if ctx.invoked_subcommand:
         return
     console.print("\n[bold]Zero-Strike Configuration[/bold]\n")
-    console.print("  configure  → [dim]zero-strike config llm[/dim]         Add LLM provider")
-    console.print("  configure  → [dim]zero-strike config azure[/dim]       Add Azure DevOps")
-    console.print("  configure  → [dim]zero-strike config nvd[/dim]         Configure NVD API key")
-    console.print("  view       → [dim]zero-strike config show[/dim]        View all config")
-    console.print("  test       → [dim]zero-strike config test[/dim]        Test connections")
-    console.print("  switch     → [dim]zero-strike config use-llm[/dim]       Switch default LLM provider")
-    console.print("  switch     → [dim]zero-strike config use-azure[/dim]     Switch default Azure org/project")
-    console.print("  remove     → [dim]zero-strike config remove-llm[/dim]   Remove an LLM entry")
-    console.print("  remove     → [dim]zero-strike config remove-azure[/dim]  Remove an Azure entry")
+    console.print("  configure  → [dim]zero-strike config llm[/dim]          Add LLM provider")
+    console.print("  configure  → [dim]zero-strike config azure[/dim]        Add Azure DevOps")
+    console.print("  configure  → [dim]zero-strike config github[/dim]       Add GitHub")
+    console.print("  configure  → [dim]zero-strike config nvd[/dim]          Configure NVD API key")
+    console.print("  view       → [dim]zero-strike config show[/dim]         View all config")
+    console.print("  test       → [dim]zero-strike config test[/dim]         Test connections")
+    console.print("  switch     → [dim]zero-strike config use-llm[/dim]        Switch default LLM provider")
+    console.print("  switch     → [dim]zero-strike config use-azure[/dim]      Switch default Azure config")
+    console.print("  switch     → [dim]zero-strike config use-github[/dim]     Switch default GitHub config")
+    console.print("  remove     → [dim]zero-strike config remove-llm[/dim]    Remove an LLM entry")
+    console.print("  remove     → [dim]zero-strike config remove-azure[/dim]   Remove an Azure entry")
+    console.print("  remove     → [dim]zero-strike config remove-github[/dim]  Remove a GitHub entry")
     console.print()
 
 
@@ -380,6 +551,43 @@ def config_azure() -> None:
     console.print(f"\n[green]Azure DevOps credentials saved (encrypted).[/green]")
 
 
+@config_app.command("github")
+def config_github() -> None:
+    """Configure GitHub credentials (owner/org + PAT for private repos and repo listing)."""
+    from src.integrations.github import GitHubIntegration
+    from src.services.config_service import ConfigService
+
+    console.print("\n[bold]Configure GitHub[/bold]\n")
+    owner = Prompt.ask("GitHub username or organization (e.g. mycompany)").strip()
+    if not owner:
+        console.print("[red]Owner/organization is required.[/red]")
+        raise typer.Exit(1)
+
+    pat = Prompt.ask("Personal Access Token (repo scope)", password=True).strip()
+    if not pat:
+        console.print("[red]Personal Access Token is required.[/red]")
+        raise typer.Exit(1)
+
+    console.print("\n[dim]Testing connection…[/dim]")
+    try:
+        repos = GitHubIntegration().list_repositories(owner, pat)
+        console.print(f"[green]Connected. Found {len(repos)} repositories.[/green]")
+    except Exception as exc:
+        console.print(f"[red]Connection failed: {exc}[/red]")
+        if not Confirm.ask("Save credentials anyway?", default=False):
+            raise typer.Exit(1)
+
+    is_default = Confirm.ask("Set as default GitHub config?", default=True)
+    ConfigService().add_source_control(
+        platform="github",
+        organization=owner,
+        project="",
+        pat_token=pat,
+        is_default=is_default,
+    )
+    console.print(f"\n[green]GitHub credentials saved (encrypted).[/green]")
+
+
 @config_app.command("nvd")
 def config_nvd() -> None:
     """Configure NVD (National Vulnerability Database) API key for enriched CVE data."""
@@ -452,15 +660,25 @@ def _pick_default_llm(svc: "ConfigService") -> None:
 
 
 def _pick_default_azure(svc: "ConfigService") -> None:
-    configs = svc.list_source_controls()
+    _pick_default_source_control(svc, platform="azure-devops")
+
+
+def _pick_default_github(svc: "ConfigService") -> None:
+    _pick_default_source_control(svc, platform="github")
+
+
+def _pick_default_source_control(svc: "ConfigService", platform: str) -> None:
+    label = "Azure DevOps" if platform == "azure-devops" else "GitHub"
+    configs = [sc for sc in svc.list_source_controls() if sc.platform == platform]
     if not configs:
-        console.print("[yellow]No Azure DevOps configs saved.[/yellow]")
+        console.print(f"[yellow]No {label} configs saved.[/yellow]")
         return
 
-    console.print("\n[bold]Saved Azure DevOps Configs[/bold]\n")
+    console.print(f"\n[bold]Saved {label} Configs[/bold]\n")
     for i, sc in enumerate(configs, 1):
         tag = " [green](current default)[/green]" if sc.is_default else ""
-        console.print(f"  {i}. {sc.platform} / {sc.organization} / {sc.project}{tag}")
+        project_part = f" / {sc.project}" if sc.project else ""
+        console.print(f"  {i}. {sc.organization}{project_part}{tag}")
 
     choice = Prompt.ask("\nSelect new default [Enter to cancel]", default="").strip()
     if not choice:
@@ -474,7 +692,8 @@ def _pick_default_azure(svc: "ConfigService") -> None:
         return
 
     svc.set_default_source_control(target.id)
-    console.print(f"[green]Default Azure config switched to: {target.organization} / {target.project}[/green]")
+    project_part = f" / {target.project}" if target.project else ""
+    console.print(f"[green]Default {label} config switched to: {target.organization}{project_part}[/green]")
 
 
 @config_app.command("show")
@@ -516,7 +735,9 @@ def config_show() -> None:
         pat = svc.get_pat(sc)
         masked_pat = f"{'*' * max(0, len(pat) - 4)}{pat[-4:]}" if len(pat) > 4 else "****"
         sc_table.add_row(
-            sc.platform, sc.organization, sc.project, masked_pat,
+            sc.platform, sc.organization,
+            sc.project if sc.project else "[dim]—[/dim]",
+            masked_pat,
             "[green]default[/green]" if sc.is_default else "",
         )
     console.print(sc_table)
@@ -531,19 +752,22 @@ def config_show() -> None:
 
     console.print()
     action = Prompt.ask(
-        "[dim]Switch default?  [l] LLM provider   [a] Azure config   [Enter] done[/dim]",
+        "[dim]Switch default?  [l] LLM   [a] Azure DevOps   [g] GitHub   [Enter] done[/dim]",
         default="",
     ).strip().lower()
     if action == "l":
         _pick_default_llm(svc)
     elif action == "a":
         _pick_default_azure(svc)
+    elif action == "g":
+        _pick_default_github(svc)
 
 
 @config_app.command("test")
 def config_test() -> None:
     """Test all saved connections — LLM providers and source control."""
     from src.integrations.azure_devops import AzureDevOpsIntegration
+    from src.integrations.github import GitHubIntegration
     from src.services.config_service import ConfigService
 
     svc = ConfigService()
@@ -591,9 +815,13 @@ def config_test() -> None:
         console.print("\n[bold]Source Control[/bold]")
         for sc in sc_configs:
             pat = svc.get_pat(sc)
-            label = f"{sc.platform} ({sc.organization}/{sc.project})"
+            project_part = f"/{sc.project}" if sc.project else ""
+            label = f"{sc.platform} ({sc.organization}{project_part})"
             try:
-                repos = AzureDevOpsIntegration().list_repositories(sc.organization, sc.project, pat)
+                if sc.platform == "github":
+                    repos = GitHubIntegration().list_repositories(sc.organization, pat)
+                else:
+                    repos = AzureDevOpsIntegration().list_repositories(sc.organization, sc.project, pat)
                 console.print(f"  [green][PASS][/green] {label} — {len(repos)} repos accessible")
             except Exception as exc:
                 console.print(f"  [red][FAIL][/red] {label} — {exc}")
@@ -692,6 +920,48 @@ def config_use_azure() -> None:
     """Switch the default Azure DevOps config."""
     from src.services.config_service import ConfigService
     _pick_default_azure(ConfigService())
+
+
+@config_app.command("use-github")
+def config_use_github() -> None:
+    """Switch the default GitHub config."""
+    from src.services.config_service import ConfigService
+    _pick_default_github(ConfigService())
+
+
+@config_app.command("remove-github")
+def config_remove_github() -> None:
+    """Remove a saved GitHub configuration entry."""
+    from src.services.config_service import ConfigService
+
+    svc = ConfigService()
+    configs = [sc for sc in svc.list_source_controls() if sc.platform == "github"]
+    if not configs:
+        console.print("[yellow]No GitHub configurations saved.[/yellow]")
+        return
+
+    console.print("\n[bold]Saved GitHub Configs[/bold]\n")
+    for i, sc in enumerate(configs, 1):
+        tag = " [green](default)[/green]" if sc.is_default else ""
+        console.print(f"  {i}. {sc.organization}{tag}")
+
+    choice = Prompt.ask("\nEnter number to delete (or Enter to cancel)", default="")
+    if not choice.strip():
+        console.print("Cancelled.")
+        return
+
+    try:
+        idx = int(choice) - 1
+        target = configs[idx]
+    except (ValueError, IndexError):
+        console.print("[red]Invalid selection.[/red]")
+        return
+
+    if Confirm.ask(f"Delete GitHub config for '{target.organization}'?", default=False):
+        svc.delete_source_control(target.id)
+        console.print("[green]Deleted.[/green]")
+    else:
+        console.print("Cancelled.")
 
 
 # ─── EXISTING COMMANDS ────────────────────────────────────────────────────────
